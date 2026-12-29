@@ -1,0 +1,215 @@
+DECLARE snapshot_date DATE DEFAULT DATE('2026-12-19');
+DECLARE lookback_days INT64 DEFAULT 90;
+
+WITH lot_items_agg AS (
+  SELECT
+    tender_id,
+    lot_id,
+    COUNT(*) AS total_items_in_lot,
+    COUNTIF(
+      LOWER(COALESCE(description, '')) LIKE '%дизел%'
+      OR LOWER(COALESCE(cpv_description, '')) LIKE '%дизел%'
+      OR LOWER(COALESCE(cpv_description, '')) LIKE '%газойл%'
+      OR cpv_code LIKE '09134%'
+    ) AS diesel_items_in_lot,
+    COUNTIF(TRIM(delivery_region) = 'Київська область') AS kyiv_obl_items,
+    COUNTIF(unit_code = 'LTR' OR LOWER(COALESCE(unit_name, '')) LIKE '%літр%') AS ltr_items,
+    COUNTIF(quantity <= 0 OR quantity IS NULL) AS non_positive_qty_items,
+    SUM(CASE WHEN quantity > 0 THEN quantity ELSE 0 END) AS total_quantity_ltr,
+    COALESCE(
+      NULLIF(TRIM(ANY_VALUE(IF(TRIM(delivery_locality) != '', delivery_locality, NULL))), ''),
+      'Невідомо'
+    ) AS delivery_locality
+  FROM `adroit-lantern-458719-q4.prozorro_portfolio.items`
+  WHERE lot_id IS NOT NULL
+  GROUP BY tender_id, lot_id
+  HAVING total_items_in_lot > 0
+     AND total_items_in_lot = diesel_items_in_lot
+     AND total_items_in_lot = kyiv_obl_items
+     AND total_items_in_lot = ltr_items
+     AND non_positive_qty_items = 0
+     AND total_quantity_ltr > 0
+),
+tender_lot_counts AS (
+  SELECT
+    tender_id,
+    COUNT(DISTINCT lot_id) AS total_lots_in_tender
+  FROM `adroit-lantern-458719-q4.prozorro_portfolio.lots`
+  GROUP BY tender_id
+),
+clean_lots AS (
+  SELECT
+    l.tender_id,
+    l.lot_id,
+    DATE(t.created_at, 'Europe/Kyiv') AS tender_created_date,
+    t.buyer_name,
+    t.source_url,
+    l.status AS lot_status,
+    CASE WHEN l.status IN ('unsuccessful', 'cancelled') THEN 1 ELSE 0 END AS is_failed_lot,
+    COALESCE(tlc.total_lots_in_tender, 1) AS total_lots_in_tender,
+    CASE
+      WHEN COALESCE(tlc.total_lots_in_tender, 1) > 1 THEN '2+ лотів (Багатолотовий)'
+      ELSE '1 лот (Однолотовий)'
+    END AS tender_lot_type,
+    lia.delivery_locality,
+    lia.total_quantity_ltr,
+    CASE
+      WHEN l.vat_included IS FALSE THEN l.estimated_amount * 1.2
+      ELSE l.estimated_amount
+    END AS est_amount_vat_inc,
+    CASE WHEN l.vat_included IS NULL THEN 1 ELSE 0 END AS est_vat_is_null
+  FROM `adroit-lantern-458719-q4.prozorro_portfolio.lots` AS l
+  INNER JOIN lot_items_agg AS lia
+    ON l.tender_id = lia.tender_id AND l.lot_id = lia.lot_id
+  LEFT JOIN `adroit-lantern-458719-q4.prozorro_portfolio.tenders` AS t
+    ON l.tender_id = t.tender_id
+  LEFT JOIN tender_lot_counts AS tlc
+    ON l.tender_id = tlc.tender_id
+  WHERE l.estimated_amount > 0
+    AND DATE(t.created_at, 'Europe/Kyiv')
+        BETWEEN DATE_SUB(snapshot_date, INTERVAL lookback_days DAY) AND snapshot_date
+),
+bids_agg AS (
+  SELECT
+    b.tender_id,
+    lv.lot_id,
+    COUNT(DISTINCT b.bid_id) AS bids_cnt,
+    MIN(
+      CASE
+        WHEN b.vat_included IS FALSE THEN COALESCE(lv.bid_amount, b.bid_amount) * 1.2
+        ELSE COALESCE(lv.bid_amount, b.bid_amount)
+      END
+    ) AS min_bid_vat_inc
+  FROM `adroit-lantern-458719-q4.prozorro_portfolio.bids` AS b
+  CROSS JOIN UNNEST(b.lot_values) AS lv
+  WHERE lv.lot_id IS NOT NULL
+  GROUP BY b.tender_id, lv.lot_id
+),
+awards_agg AS (
+  SELECT
+    a.tender_id,
+    a.lot_id,
+    COUNTIF(a.status = 'unsuccessful') AS disqualified_awards_cnt,
+    COUNTIF(a.status = 'active') AS active_awards_cnt,
+    ANY_VALUE(IF(a.status = 'active', a.suppliers[SAFE_OFFSET(0)].organization_name, NULL)) AS award_supplier_name
+  FROM `adroit-lantern-458719-q4.prozorro_portfolio.awards` AS a
+  GROUP BY a.tender_id, a.lot_id
+),
+-- Жорстка дедуплікація контрактів за contract_id (беремо найсвіжіший/актуальний запис)
+contracts_dedup AS (
+  SELECT
+    a.tender_id,
+    a.lot_id,
+    c.contract_id,
+    c.status AS contract_status,
+    CASE WHEN c.vat_included IS FALSE THEN c.contract_amount * 1.2 ELSE c.contract_amount END AS contract_amount_vat_inc,
+    c.suppliers[SAFE_OFFSET(0)].organization_name AS supplier_name,
+    ROW_NUMBER() OVER (
+      PARTITION BY c.contract_id
+      ORDER BY c.date_modified DESC NULLS LAST, c.contract_amount DESC
+    ) AS rn
+  FROM `adroit-lantern-458719-q4.prozorro_portfolio.awards` AS a
+  INNER JOIN `adroit-lantern-458719-q4.prozorro_portfolio.contracts` AS c
+    ON a.tender_id = c.tender_id AND a.award_id = c.award_id
+  WHERE c.status = 'active'
+    AND c.contract_amount > 0
+),
+contracts_clean AS (
+  SELECT
+    tender_id,
+    lot_id,
+    contract_id,
+    contract_amount_vat_inc,
+    COALESCE(NULLIF(TRIM(supplier_name), ''), 'Не визначено') AS supplier_name
+  FROM contracts_dedup
+  WHERE rn = 1
+),
+contracts_agg AS (
+  SELECT
+    tender_id,
+    lot_id,
+    COUNT(DISTINCT contract_id) AS active_contracts_cnt,
+    COUNT(DISTINCT supplier_name) AS distinct_suppliers_cnt,
+    ROUND(SUM(contract_amount_vat_inc), 2) AS contract_amount_vat_inc,
+    -- Фіксуємо конфлікт постачальників замість прихованого ANY_VALUE
+    CASE
+      WHEN COUNT(DISTINCT supplier_name) > 1 THEN 'КОНФЛІКТ_ПОСТАЧАЛЬНИКІВ'
+      ELSE MIN(supplier_name)
+    END AS contract_supplier_name
+  FROM contracts_clean
+  GROUP BY tender_id, lot_id
+),
+scored_lots AS (
+  SELECT
+    cl.tender_id,
+    cl.lot_id,
+    cl.tender_created_date,
+    snapshot_date AS tenders_created_up_to_date,
+    lookback_days AS lookback_window_days,
+    cl.buyer_name,
+    COALESCE(ca.contract_supplier_name, aa.award_supplier_name, 'Не визначено') AS supplier_name,
+    COALESCE(ca.distinct_suppliers_cnt, 0) AS distinct_suppliers_cnt,
+    cl.source_url,
+    cl.lot_status,
+    CASE
+      WHEN cl.is_failed_lot = 1 THEN 'Не відбулися'
+      WHEN COALESCE(ca.active_contracts_cnt, 0) > 0 THEN 'Завершено (контракт)'
+      ELSE 'Активні / на підписанні'
+    END AS lot_outcome_group,
+    cl.is_failed_lot,
+    cl.est_vat_is_null,
+    cl.total_lots_in_tender,
+    cl.tender_lot_type,
+    cl.delivery_locality,
+    cl.total_quantity_ltr,
+    ROUND(SAFE_DIVIDE(cl.est_amount_vat_inc, cl.total_quantity_ltr), 2) AS est_price_ltr_vat,
+    ROUND(
+      PERCENTILE_CONT(SAFE_DIVIDE(cl.est_amount_vat_inc, cl.total_quantity_ltr), 0.5)
+        OVER (PARTITION BY cl.tender_lot_type)
+    , 2) AS segment_median_est_price_ltr_vat,
+    COALESCE(ba.bids_cnt, 0) AS bids_cnt,
+    CASE
+      WHEN COALESCE(ba.bids_cnt, 0) >= 4 THEN '4+'
+      ELSE CAST(COALESCE(ba.bids_cnt, 0) AS STRING)
+    END AS bids_bucket,
+    COALESCE(aa.disqualified_awards_cnt, 0) AS disqualified_awards_cnt,
+    COALESCE(aa.active_awards_cnt, 0) AS active_awards_cnt,
+    ROUND(SAFE_DIVIDE(ba.min_bid_vat_inc, cl.total_quantity_ltr), 2) AS min_bid_price_ltr_vat,
+    COALESCE(ca.active_contracts_cnt, 0) AS contracts_cnt,
+    COALESCE(ca.contract_amount_vat_inc, 0) AS contract_amount_vat_inc,
+    -- Перевірка потенційного шарингу/переоцінки обсягу контракту в багатолотових тендерах
+    CASE
+      WHEN COALESCE(ca.contract_amount_vat_inc, 0) > 0
+           AND SAFE_DIVIDE(ca.contract_amount_vat_inc, cl.total_quantity_ltr) < 30 THEN 'ПЕРЕВІРИТИ_ОБСЯГ_НИЗЬКА_ЦІНА'
+      WHEN COALESCE(ca.contract_amount_vat_inc, 0) > 0
+           AND SAFE_DIVIDE(ca.contract_amount_vat_inc, cl.total_quantity_ltr) > 200 THEN 'ПЕРЕВІРИТИ_ОБСЯГ_ВИСОКА_ЦІНА'
+      ELSE 'OK'
+    END AS qty_price_sanity_flag,
+    NULLIF(ROUND(SAFE_DIVIDE(ca.contract_amount_vat_inc, cl.total_quantity_ltr), 2), 0) AS contract_price_ltr_vat,
+    CASE
+      WHEN ca.contract_amount_vat_inc > 0
+        THEN ROUND(SAFE_DIVIDE(cl.est_amount_vat_inc - ca.contract_amount_vat_inc, cl.est_amount_vat_inc) * 100, 2)
+      ELSE NULL
+    END AS savings_pct
+  FROM clean_lots AS cl
+  LEFT JOIN bids_agg AS ba ON cl.tender_id = ba.tender_id AND cl.lot_id = ba.lot_id
+  LEFT JOIN awards_agg AS aa ON cl.tender_id = aa.tender_id AND cl.lot_id = aa.lot_id
+  LEFT JOIN contracts_agg AS ca ON cl.tender_id = ca.tender_id AND cl.lot_id = ca.lot_id
+)
+SELECT
+  *,
+  ROUND(
+    SAFE_DIVIDE(est_price_ltr_vat - segment_median_est_price_ltr_vat, segment_median_est_price_ltr_vat) * 100,
+    2
+  ) AS est_diff_vs_segment_median_pct,
+  CASE
+    WHEN distinct_suppliers_cnt > 1 OR qty_price_sanity_flag != 'OK' THEN 'Аудит цілісності даних'
+    WHEN est_price_ltr_vat >= segment_median_est_price_ltr_vat * 2.0 THEN 'Аномально висока стартова ціна (2x+ сегменту)'
+    WHEN disqualified_awards_cnt > 0 THEN 'Є дискваліфікації'
+    WHEN est_price_ltr_vat < segment_median_est_price_ltr_vat * 0.92
+         AND bids_cnt >= 2 AND is_failed_lot = 0 THEN 'Потенційно цікавий лот'
+    ELSE 'Стандартний лот'
+  END AS audit_signal
+FROM scored_lots
+ORDER BY tender_created_date DESC, total_quantity_ltr DESC;
+
